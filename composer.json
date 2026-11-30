@@ -1,0 +1,23 @@
+{
+    "name": "owner888/php-async",
+    "description": "Zero-dependency pure-PHP Fiber runtime with pluggable scheduling, native I/O polling, non-blocking TCP/TLS sockets, DNS, futures and cancellation.",
+    "type": "library",
+    "keywords": ["async", "fiber", "event-loop", "io-poll", "socket", "tls", "dns"],
+    "license": "MIT",
+    "require": {
+        "php": ">=8.3",
+        "ext-openssl": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0 || ^12.0"
+    },
+    "autoload": {
+        "psr-4": {"Owner888\\Async\\": "src/"}
+    },
+    "autoload-dev": {
+        "psr-4": {"Owner888\\Async\\Test\\": "tests/"}
+    },
+    "scripts": {
+        "test": "phpunit"
+    }
+}
