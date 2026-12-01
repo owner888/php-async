@@ -28,7 +28,7 @@ Async::run(static function (): void {
 });
 ```
 
-`Async::spawn()` starts another Fiber and returns a `Future`; `Future::await()` suspends the caller until completion. `AbortController` provides cancellation. The default `Loop` uses native `Io\Poll` on PHP 8.6+ where supported, and falls back to `stream_select` otherwise.
+`Async::spawn()` starts another Fiber and returns a `Future`; `Future::await()` suspends the caller until completion. `AbortController` provides cancellation, `Mutex` serializes Fiber critical sections, and `Channel` provides Go-style unbuffered/buffered Fiber channels. The default `Loop` uses native `Io\Poll` on PHP 8.6+ where supported, and falls back to `stream_select` otherwise.
 
 ## Embed in an existing event loop
 
