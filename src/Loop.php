@@ -97,6 +97,22 @@ final class Loop implements Scheduler
     /** @var array<string, Closure(float): void> `onSleep()`'s callbacks */
     private array $sleepers = [];
 
+    /** @var array<string, array{signal: int, callback: Closure(int): void}> `onSignal()` watchers */
+    private array $signals = [];
+
+    /** @var array<int, array<string, string>> POSIX signal number => watcher ids */
+    private array $signalWatchers = [];
+
+    /** @var resource|null Read end of the non-blocking self-pipe waking poll() on signals */
+    private mixed $signalRead = null;
+
+    /** @var resource|null Write end of the non-blocking self-pipe */
+    private mixed $signalWrite = null;
+
+    private ?string $signalReaderId = null;
+
+    private string $signalReadBuf = '';
+
     /** The wall clock and the monotonic clock at the end of the last tick, to tell a sleep by. */
     private ?float $lastWall = null;
 
@@ -164,6 +180,9 @@ final class Loop implements Scheduler
      */
     public static function reset(): void
     {
+        if (self::$scheduler instanceof self) {
+            self::$scheduler->teardownSignals();
+        }
         self::$scheduler = null;
     }
 
@@ -215,13 +234,28 @@ final class Loop implements Scheduler
         return $id;
     }
 
-    /** Disarm a reader, a writer, a timer or a sleep callback. Unknown ids are a no-op. */
+    /** Disarm a reader, a writer, a timer, a signal or a sleep callback. Unknown ids are a no-op. */
     #[\Override]
     public function cancel(string $id): void
     {
         $reader = $this->readers[$id] ?? null;
         $writer = $this->writers[$id] ?? null;
-        unset($this->readers[$id], $this->writers[$id], $this->timers[$id], $this->sleepers[$id]);
+        $signalEntry = $this->signals[$id] ?? null;
+        unset($this->readers[$id], $this->writers[$id], $this->timers[$id], $this->sleepers[$id], $this->signals[$id]);
+
+        if ($signalEntry !== null) {
+            $sig = $signalEntry['signal'];
+            unset($this->signalWatchers[$sig][$id]);
+            if (($this->signalWatchers[$sig] ?? []) === []) {
+                unset($this->signalWatchers[$sig]);
+                if (function_exists('pcntl_signal')) {
+                    pcntl_signal($sig, \SIG_DFL);
+                }
+            }
+            if ($this->signals === []) {
+                $this->teardownSignalPipe();
+            }
+        }
 
         if ($this->pollContext !== null && ($reader !== null || $writer !== null)) {
             $stream = ($reader ?? $writer)['stream'];
@@ -235,6 +269,147 @@ final class Loop implements Scheduler
             }
             $this->syncPoll($streamId, $stream);
         }
+    }
+
+    /**
+     * Invoke $callback whenever POSIX signal $signal arrives.
+     *
+     * Uses a non-blocking self-pipe (Unix socketpair) registered on the loop so arriving signals
+     * immediately wake a blocked `Io\Poll::wait()` / `stream_select()` with zero polling and run
+     * $callback on the normal loop turn rather than inside the async signal handler stack.
+     *
+     * @param Closure(int): void $callback receives the signal number
+     * @return string watcher id for cancel()
+     */
+    public function onSignal(int $signal, Closure $callback): string
+    {
+        if (!function_exists('pcntl_signal') || !function_exists('pcntl_async_signals')) {
+            throw new AsyncError('Loop::onSignal() requires the pcntl extension');
+        }
+
+        $this->ensureSignalPipe();
+
+        $id = 'g' . self::$nextId++;
+        $this->signals[$id] = ['signal' => $signal, 'callback' => $callback];
+
+        $firstForSignal = ($this->signalWatchers[$signal] ?? []) === [];
+        $this->signalWatchers[$signal][$id] = $id;
+
+        if ($firstForSignal) {
+            pcntl_async_signals(true);
+            $writeSock = $this->signalWrite;
+            if (!pcntl_signal($signal, static function (int $sig) use ($writeSock): void {
+                if (is_resource($writeSock)) {
+                    set_error_handler(static fn (): bool => true);
+                    try {
+                        fwrite($writeSock, pack('N', $sig));
+                    } finally {
+                        restore_error_handler();
+                    }
+                }
+            })) {
+                unset($this->signals[$id], $this->signalWatchers[$signal]);
+                if ($this->signals === []) {
+                    $this->teardownSignalPipe();
+                }
+                throw new AsyncError("Failed to install handler for signal {$signal}");
+            }
+        }
+
+        return $id;
+    }
+
+    private function ensureSignalPipe(): void
+    {
+        if ($this->signalRead !== null) {
+            return;
+        }
+
+        $pair = stream_socket_pair(\STREAM_PF_UNIX, \STREAM_SOCK_STREAM, \STREAM_IPPROTO_IP);
+        if ($pair === false) {
+            throw new AsyncError('Failed to create signal self-pipe');
+        }
+
+        stream_set_blocking($pair[0], false);
+        stream_set_blocking($pair[1], false);
+        $this->signalRead = $pair[0];
+        $this->signalWrite = $pair[1];
+        $this->signalReadBuf = '';
+
+        $this->signalReaderId = $this->onReadable($this->signalRead, function ($stream): void {
+            $chunk = '';
+            set_error_handler(static fn (): bool => true);
+            try {
+                while (is_resource($stream)) {
+                    $part = fread($stream, 1024);
+                    if ($part === false || $part === '') {
+                        break;
+                    }
+                    $chunk .= $part;
+                }
+            } finally {
+                restore_error_handler();
+            }
+
+            if ($chunk === '') {
+                return;
+            }
+
+            $this->signalReadBuf .= $chunk;
+            while (strlen($this->signalReadBuf) >= 4) {
+                $raw = substr($this->signalReadBuf, 0, 4);
+                $this->signalReadBuf = substr($this->signalReadBuf, 4);
+                $unpacked = unpack('Nsig', $raw);
+                if (!is_array($unpacked)) {
+                    continue;
+                }
+                $sig = (int) $unpacked['sig'];
+                foreach ($this->signalWatchers[$sig] ?? [] as $watcherId) {
+                    if (isset($this->signals[$watcherId])) {
+                        $this->safely($this->signals[$watcherId]['callback'], $sig);
+                    }
+                }
+            }
+        });
+    }
+
+    private function teardownSignalPipe(): void
+    {
+        if ($this->signalReaderId !== null) {
+            $readerId = $this->signalReaderId;
+            $this->signalReaderId = null;
+            $this->cancel($readerId);
+        }
+
+        $read = $this->signalRead;
+        $write = $this->signalWrite;
+        $this->signalRead = null;
+        $this->signalWrite = null;
+        $this->signalReadBuf = '';
+
+        set_error_handler(static fn (): bool => true);
+        try {
+            if (is_resource($read)) {
+                fclose($read);
+            }
+            if (is_resource($write)) {
+                fclose($write);
+            }
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    private function teardownSignals(): void
+    {
+        if (function_exists('pcntl_signal')) {
+            foreach (array_keys($this->signalWatchers) as $sig) {
+                pcntl_signal($sig, \SIG_DFL);
+            }
+        }
+        $this->signals = [];
+        $this->signalWatchers = [];
+        $this->teardownSignalPipe();
     }
 
     /**
