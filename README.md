@@ -47,6 +47,9 @@ Loop::useScheduler(new class(EventLoop::getDriver()) implements Scheduler {
     public function delay(float $seconds, Closure $callback): string {
         return $this->driver->delay($seconds, static fn (string $id) => $callback());
     }
+    public function repeat(float $seconds, Closure $callback): string {
+        return $this->driver->repeat($seconds, static fn (string $id) => $callback());
+    }
     public function onReadable($stream, Closure $callback): string {
         return $this->driver->onReadable($stream, static fn (string $id, $ready) => $callback($ready));
     }

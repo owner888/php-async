@@ -53,7 +53,7 @@ final class Loop implements Scheduler
     /** @var array<int, array<string, string>> stream resource id => writer watcher ids */
     private array $streamWriters = [];
 
-    /** @var array<string, array{at: float, callback: Closure}> */
+    /** @var array<string, array{at: float, interval: ?float, callback: Closure}> */
     private array $timers = [];
 
     /** @var list<Closure> */
@@ -466,7 +466,18 @@ final class Loop implements Scheduler
     public function delay(float $seconds, Closure $callback): string
     {
         $id = 't' . self::$nextId++;
-        $this->timers[$id] = ['at' => microtime(true) + $seconds, 'callback' => $callback];
+        $this->timers[$id] = ['at' => microtime(true) + $seconds, 'interval' => null, 'callback' => $callback];
+
+        return $id;
+    }
+
+    /** Schedule a repeating timer; return an id that can be cancelled via cancel(). */
+    #[\Override]
+    public function repeat(float $seconds, Closure $callback): string
+    {
+        $id = 't' . self::$nextId++;
+        $interval = max(0.0, $seconds);
+        $this->timers[$id] = ['at' => microtime(true) + $interval, 'interval' => $interval, 'callback' => $callback];
 
         return $id;
     }
@@ -1076,11 +1087,18 @@ final class Loop implements Scheduler
         $now = microtime(true);
 
         foreach ($this->timers as $id => $timer) {
+            if (!isset($this->timers[$id])) {
+                continue;
+            }
             if ($timer['at'] > $now) {
                 continue;
             }
 
-            unset($this->timers[$id]);
+            if ($timer['interval'] !== null) {
+                $this->timers[$id]['at'] = $now + $timer['interval'];
+            } else {
+                unset($this->timers[$id]);
+            }
             $this->safely($timer['callback']);
         }
     }
