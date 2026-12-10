@@ -35,6 +35,13 @@ final class Loop implements Scheduler
      */
     private ?object $pollContext = null;
 
+    /** Cached Duration singletons for Io\Poll::wait() (avoids per-tick Duration allocations) */
+    private ?object $zeroDuration = null;
+    private ?object $maxPollDuration = null;
+
+    /** When true, validates every watched stream with is_resource() before each Io\Poll tick */
+    private bool $strictStreamValidation = true;
+
     /** @var array<int, object> stream resource id => `Io\Poll\Watcher` */
     private array $pollWatchers = [];
 
@@ -149,7 +156,20 @@ final class Loop implements Scheduler
 
         if (\PHP_VERSION_ID >= 80600 && \PHP_OS_FAMILY !== 'Windows' && class_exists(\Io\Poll\Context::class)) {
             $this->pollContext = new \Io\Poll\Context();
+            $this->zeroDuration = \Time\Duration::fromSeconds(0, 0);
+            $this->maxPollDuration = \Time\Duration::fromSeconds((int) self::MAX_POLL, 0);
         }
+    }
+
+    /**
+     * Toggle per-tick O(N) closed-stream validation on the `Io\Poll` backend.
+     *
+     * High-connection servers that guarantee watchers are always cancelled before `fclose()`
+     * can disable this for true O(1) polling at C10K+ concurrency.
+     */
+    public function setStrictStreamValidation(bool $strict): void
+    {
+        $this->strictStreamValidation = $strict;
     }
 
     /** The native loop, for standalone hosts that own the thread. */
@@ -886,18 +906,27 @@ final class Loop implements Scheduler
         }
 
         if ($this->pollContext !== null) {
-            foreach ($this->readers as $id => $watcher) {
-                if (!is_resource($watcher['stream'])) {
-                    throw new AsyncError("Reader {$id} watches a closed stream; cancel the watcher before closing it");
-                }
-            }
-            if ($this->writers !== []) {
-                foreach ($this->writers as $id => $watcher) {
+            if ($this->strictStreamValidation) {
+                foreach ($this->readers as $id => $watcher) {
                     if (!is_resource($watcher['stream'])) {
-                        throw new AsyncError("Writer {$id} watches a closed stream; cancel the watcher before closing it");
+                        throw new AsyncError("Reader {$id} watches a closed stream; cancel the watcher before closing it");
+                    }
+                }
+                if ($this->writers !== []) {
+                    foreach ($this->writers as $id => $watcher) {
+                        if (!is_resource($watcher['stream'])) {
+                            throw new AsyncError("Writer {$id} watches a closed stream; cancel the watcher before closing it");
+                        }
                     }
                 }
             }
+
+            // Zero-allocation direct dispatch fast path for the 99.9% Io\Poll case
+            if ($this->alwaysReady === [] && $this->writers === [] && $this->onStall === null && $this->onError === null) {
+                $this->pollAndDispatchReadersFast($timeout);
+                return;
+            }
+
             [$readIds, $writeIds] = $this->waitPoll($timeout);
         } else {
             $read = [];
@@ -1095,6 +1124,10 @@ final class Loop implements Scheduler
         if ($this->pollWatchers !== [] && $this->pollContext !== null) {
             if ($timeout === null) {
                 $duration = null;
+            } elseif ($timeout <= 0.0) {
+                $duration = $this->zeroDuration;
+            } elseif ($timeout >= self::MAX_POLL) {
+                $duration = $this->maxPollDuration;
             } else {
                 $seconds = (int) $timeout;
                 $duration = \Time\Duration::fromSeconds($seconds, (int) (($timeout - $seconds) * 1_000_000_000));
@@ -1146,6 +1179,52 @@ final class Loop implements Scheduler
         }
 
         return [$readIds, $writeIds];
+    }
+
+    /**
+     * Zero-allocation O(ready) poll+dispatch fast path when only readers are active on Io\Poll.
+     */
+    private function pollAndDispatchReadersFast(?float $timeout): void
+    {
+        if ($this->pollWatchers === [] || $this->pollContext === null) {
+            return;
+        }
+
+        if ($timeout === null) {
+            $duration = null;
+        } elseif ($timeout <= 0.0) {
+            $duration = $this->zeroDuration;
+        } elseif ($timeout >= self::MAX_POLL) {
+            $duration = $this->maxPollDuration;
+        } else {
+            $seconds = (int) $timeout;
+            $duration = \Time\Duration::fromSeconds($seconds, (int) (($timeout - $seconds) * 1_000_000_000));
+        }
+
+        try {
+            $watchers = $this->pollContext->wait($duration);
+        } catch (\Io\Poll\FailedPollWaitException $e) {
+            if ($e->getCode() === \Io\Poll\FailedPollOperationException::ERROR_INTERRUPTED) {
+                return;
+            }
+
+            throw new AsyncError("Io\\Poll\\Context::wait() failed: {$e->getMessage()}", previous: $e);
+        }
+
+        foreach ($watchers as $watcher) {
+            /** @var int $streamId */
+            $streamId = $watcher->getData();
+            $ids = $this->streamReaders[$streamId] ?? null;
+            if ($ids === null) {
+                continue;
+            }
+            foreach ($ids as $id) {
+                if (isset($this->readers[$id])) {
+                    $r = $this->readers[$id];
+                    ($r['callback'])($r['stream']);
+                }
+            }
+        }
     }
 
     private function runTimers(): void
