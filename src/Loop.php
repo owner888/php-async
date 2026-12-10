@@ -56,6 +56,10 @@ final class Loop implements Scheduler
     /** @var array<string, array{at: float, interval: ?float, callback: Closure}> */
     private array $timers = [];
 
+    private ?float $nextTimerAt = null;
+
+    private bool $nextTimerDirty = false;
+
     /** @var list<Closure> */
     private array $queue = [];
 
@@ -241,7 +245,16 @@ final class Loop implements Scheduler
         $reader = $this->readers[$id] ?? null;
         $writer = $this->writers[$id] ?? null;
         $signalEntry = $this->signals[$id] ?? null;
+        $hadTimer = isset($this->timers[$id]);
         unset($this->readers[$id], $this->writers[$id], $this->timers[$id], $this->sleepers[$id], $this->signals[$id]);
+        if ($hadTimer) {
+            if ($this->timers === []) {
+                $this->nextTimerAt = null;
+                $this->nextTimerDirty = false;
+            } else {
+                $this->nextTimerDirty = true;
+            }
+        }
 
         if ($signalEntry !== null) {
             $sig = $signalEntry['signal'];
@@ -466,7 +479,11 @@ final class Loop implements Scheduler
     public function delay(float $seconds, Closure $callback): string
     {
         $id = 't' . self::$nextId++;
-        $this->timers[$id] = ['at' => microtime(true) + $seconds, 'interval' => null, 'callback' => $callback];
+        $at = microtime(true) + $seconds;
+        $this->timers[$id] = ['at' => $at, 'interval' => null, 'callback' => $callback];
+        if ($this->nextTimerAt === null || $at < $this->nextTimerAt) {
+            $this->nextTimerAt = $at;
+        }
 
         return $id;
     }
@@ -477,7 +494,11 @@ final class Loop implements Scheduler
     {
         $id = 't' . self::$nextId++;
         $interval = max(0.0, $seconds);
-        $this->timers[$id] = ['at' => microtime(true) + $interval, 'interval' => $interval, 'callback' => $callback];
+        $at = microtime(true) + $interval;
+        $this->timers[$id] = ['at' => $at, 'interval' => $interval, 'callback' => $callback];
+        if ($this->nextTimerAt === null || $at < $this->nextTimerAt) {
+            $this->nextTimerAt = $at;
+        }
 
         return $id;
     }
@@ -539,6 +560,10 @@ final class Loop implements Scheduler
      */
     private function noticeSleep(): void
     {
+        if ($this->sleepers === [] && $this->monotonic === null) {
+            return;
+        }
+
         $wall = microtime(true);
         $monotonic = $this->monotonic !== null ? ($this->monotonic)() : hrtime(true) / 1e9;
 
@@ -655,9 +680,12 @@ final class Loop implements Scheduler
     /** @internal `Future::await()` says a coroutine is running again, when stalls are watched. */
     public function noteResume(): void
     {
-        $fiber = \Fiber::getCurrent();
+        if ($this->onStall === null) {
+            return;
+        }
 
-        if ($this->onStall === null || $fiber === null) {
+        $fiber = \Fiber::getCurrent();
+        if ($fiber === null) {
             return;
         }
 
@@ -787,6 +815,10 @@ final class Loop implements Scheduler
 
     private function runQueue(): void
     {
+        if ($this->queue === []) {
+            return;
+        }
+
         // Snapshot: callbacks queued by these callbacks belong to the next tick,
         // otherwise a self-deferring callback starves I/O forever.
         $queue = $this->queue;
@@ -815,21 +847,29 @@ final class Loop implements Scheduler
             return 0.0;
         }
 
-        $next = null;
-        foreach ($this->timers as $timer) {
-            if ($next === null || $timer['at'] < $next) {
-                $next = $timer['at'];
-            }
+        if ($this->timers === []) {
+            return null;
         }
 
-        if ($next === null) {
+        if ($this->nextTimerDirty || $this->nextTimerAt === null) {
+            $next = null;
+            foreach ($this->timers as $timer) {
+                if ($next === null || $timer['at'] < $next) {
+                    $next = $timer['at'];
+                }
+            }
+            $this->nextTimerAt = $next;
+            $this->nextTimerDirty = false;
+        }
+
+        if ($this->nextTimerAt === null) {
             return null;
         }
 
         // Floor at zero: an overdue timer yields a negative delay, and stream_select()
         // rejects a negative timeout. Zero means "poll once and move on", which is what
         // an overdue timer wants anyway.
-        return min(self::MAX_POLL, max(0.0, $next - microtime(true)));
+        return min(self::MAX_POLL, max(0.0, $this->nextTimerAt - microtime(true)));
     }
 
     private function poll(?float $timeout): void
@@ -845,42 +885,66 @@ final class Loop implements Scheduler
             return;
         }
 
-        // A closed stream is dropped from the array by stream_select(), which then
-        // reports "No stream arrays were passed" — pointing at the wrong thing entirely.
-        // Name the watcher instead: closing a stream without cancelling its watcher is
-        // the actual mistake, and it is an easy one to make when a socket hits EOF.
-        $read = [];
-        foreach ($this->readers as $id => $watcher) {
-            if (!is_resource($watcher['stream'])) {
-                throw new AsyncError("Reader {$id} watches a closed stream; cancel the watcher before closing it");
+        if ($this->pollContext !== null) {
+            foreach ($this->readers as $id => $watcher) {
+                if (!is_resource($watcher['stream'])) {
+                    throw new AsyncError("Reader {$id} watches a closed stream; cancel the watcher before closing it");
+                }
+            }
+            if ($this->writers !== []) {
+                foreach ($this->writers as $id => $watcher) {
+                    if (!is_resource($watcher['stream'])) {
+                        throw new AsyncError("Writer {$id} watches a closed stream; cancel the watcher before closing it");
+                    }
+                }
+            }
+            [$readIds, $writeIds] = $this->waitPoll($timeout);
+        } else {
+            $read = [];
+            foreach ($this->readers as $id => $watcher) {
+                if (!is_resource($watcher['stream'])) {
+                    throw new AsyncError("Reader {$id} watches a closed stream; cancel the watcher before closing it");
+                }
+
+                $read[$id] = $watcher['stream'];
             }
 
-            $read[$id] = $watcher['stream'];
-        }
+            $write = [];
+            foreach ($this->writers as $id => $watcher) {
+                if (!is_resource($watcher['stream'])) {
+                    throw new AsyncError("Writer {$id} watches a closed stream; cancel the watcher before closing it");
+                }
 
-        $write = [];
-        foreach ($this->writers as $id => $watcher) {
-            if (!is_resource($watcher['stream'])) {
-                throw new AsyncError("Writer {$id} watches a closed stream; cancel the watcher before closing it");
+                $write[$id] = $watcher['stream'];
             }
 
-            $write[$id] = $watcher['stream'];
+            [$readIds, $writeIds] = $this->waitSelect($read, $write, $timeout);
         }
 
-        [$readIds, $writeIds] = $this->pollContext !== null
-            ? $this->waitPoll($timeout)
-            : $this->waitSelect($read, $write, $timeout);
+        $directDispatch = $this->onStall === null && $this->onError === null;
 
         foreach ($readIds as $id) {
             // A callback may have cancelled a later watcher in this same batch.
             if (isset($this->readers[$id])) {
-                $this->safely($this->readers[$id]['callback'], $this->readers[$id]['stream']);
+                $r = $this->readers[$id];
+                if ($directDispatch) {
+                    ($r['callback'])($r['stream']);
+                } else {
+                    $this->safely($r['callback'], $r['stream']);
+                }
             }
         }
 
-        foreach ($writeIds as $id) {
-            if (isset($this->writers[$id])) {
-                $this->safely($this->writers[$id]['callback'], $this->writers[$id]['stream']);
+        if ($writeIds !== []) {
+            foreach ($writeIds as $id) {
+                if (isset($this->writers[$id])) {
+                    $w = $this->writers[$id];
+                    if ($directDispatch) {
+                        ($w['callback'])($w['stream']);
+                    } else {
+                        $this->safely($w['callback'], $w['stream']);
+                    }
+                }
             }
         }
     }
@@ -1050,12 +1114,14 @@ final class Loop implements Scheduler
         $readIds = [];
         $writeIds = [];
 
-        foreach (array_keys($this->alwaysReady) as $streamId) {
-            foreach ($this->streamReaders[$streamId] ?? [] as $id) {
-                $readIds[$id] = $id;
-            }
-            foreach ($this->streamWriters[$streamId] ?? [] as $id) {
-                $writeIds[$id] = $id;
+        if ($this->alwaysReady !== []) {
+            foreach (array_keys($this->alwaysReady) as $streamId) {
+                foreach ($this->streamReaders[$streamId] ?? [] as $id) {
+                    $readIds[$id] = $id;
+                }
+                foreach ($this->streamWriters[$streamId] ?? [] as $id) {
+                    $writeIds[$id] = $id;
+                }
             }
         }
 
@@ -1072,34 +1138,58 @@ final class Loop implements Scheduler
                 }
             }
 
-            if ($aborted || $watcher->hasTriggered(\Io\Poll\Event::Write)) {
+            if ($this->writers !== [] && ($aborted || $watcher->hasTriggered(\Io\Poll\Event::Write))) {
                 foreach ($this->streamWriters[$streamId] ?? [] as $id) {
                     $writeIds[$id] = $id;
                 }
             }
         }
 
-        return [array_values($readIds), array_values($writeIds)];
+        return [$readIds, $writeIds];
     }
 
     private function runTimers(): void
     {
-        $now = microtime(true);
+        if ($this->timers === []) {
+            return;
+        }
 
+        $now = microtime(true);
+        if (!$this->nextTimerDirty && $this->nextTimerAt !== null && $now < $this->nextTimerAt) {
+            return;
+        }
+
+        $next = null;
         foreach ($this->timers as $id => $timer) {
             if (!isset($this->timers[$id])) {
                 continue;
             }
             if ($timer['at'] > $now) {
+                if ($next === null || $timer['at'] < $next) {
+                    $next = $timer['at'];
+                }
                 continue;
             }
 
             if ($timer['interval'] !== null) {
-                $this->timers[$id]['at'] = $now + $timer['interval'];
+                $newAt = $now + $timer['interval'];
+                $this->timers[$id]['at'] = $newAt;
+                if ($next === null || $newAt < $next) {
+                    $next = $newAt;
+                }
             } else {
                 unset($this->timers[$id]);
             }
             $this->safely($timer['callback']);
+        }
+
+        // Callbacks may have added/cancelled timers; if timers still exist, mark dirty only if needed
+        if ($this->timers === []) {
+            $this->nextTimerAt = null;
+            $this->nextTimerDirty = false;
+        } else {
+            $this->nextTimerAt = $next;
+            $this->nextTimerDirty = true;
         }
     }
 }
