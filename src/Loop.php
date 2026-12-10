@@ -89,6 +89,9 @@ final class Loop implements Scheduler
     /** @var Closure(float, string, ?string, ?string, array{gcRuns: int, gcSeconds: float, memory: int}): void|null `watchStalls()`'s reporter */
     private ?Closure $onStall = null;
 
+    /** Fast public flag mirroring `$onStall !== null` so hot Fiber suspends skip noteSuspend/noteResume calls */
+    public bool $watchingStalls = false;
+
     private float $stallThreshold = 0.3;
 
     /** Where a coroutine last suspended — `noteSuspend()`, while stalls are watched. */
@@ -629,7 +632,86 @@ final class Loop implements Scheduler
     {
         $this->stopped = false;
 
-        while (!$this->stopped && !$this->isIdle()) {
+        while (!$this->stopped) {
+            // Inlined zero-overhead Io\Poll fast loop (compiles into a single tracing-JIT loop)
+            if (
+                $this->pollContext !== null
+                && !$this->strictStreamValidation
+                && $this->pollWatchers !== []
+                && $this->queue === []
+                && $this->writers === []
+                && $this->alwaysReady === []
+                && $this->onStall === null
+                && $this->onError === null
+                && $this->sleepers === []
+                && $this->monotonic === null
+            ) {
+                $duration = null;
+                if ($this->timers !== []) {
+                    if ($this->nextTimerDirty || $this->nextTimerAt === null) {
+                        $next = null;
+                        foreach ($this->timers as $timer) {
+                            if ($next === null || $timer['at'] < $next) {
+                                $next = $timer['at'];
+                            }
+                        }
+                        $this->nextTimerAt = $next;
+                        $this->nextTimerDirty = false;
+                    }
+                    if ($this->nextTimerAt !== null) {
+                        $rem = $this->nextTimerAt - microtime(true);
+                        if ($rem <= 0.0) {
+                            $duration = $this->zeroDuration;
+                        } elseif ($rem >= self::MAX_POLL) {
+                            $duration = $this->maxPollDuration;
+                        } else {
+                            $sec = (int) $rem;
+                            $duration = \Time\Duration::fromSeconds($sec, (int) (($rem - $sec) * 1_000_000_000));
+                        }
+                    }
+                }
+
+                try {
+                    $watchers = $this->pollContext->wait($duration);
+                } catch (\Io\Poll\FailedPollWaitException $e) {
+                    if ($e->getCode() === \Io\Poll\FailedPollOperationException::ERROR_INTERRUPTED) {
+                        $watchers = [];
+                    } else {
+                        throw new AsyncError("Io\\Poll\\Context::wait() failed: {$e->getMessage()}", previous: $e);
+                    }
+                }
+
+                foreach ($watchers as $watcher) {
+                    /** @var int $streamId */
+                    $streamId = $watcher->getData();
+                    $fast = $this->fastReaders[$streamId] ?? null;
+                    if ($fast !== null) {
+                        ($fast[1])($fast[2]);
+                        continue;
+                    }
+                    $ids = $this->streamReaders[$streamId] ?? null;
+                    if ($ids === null) {
+                        continue;
+                    }
+                    foreach ($ids as $id) {
+                        if (isset($this->readers[$id])) {
+                            $r = $this->readers[$id];
+                            ($r['callback'])($r['stream']);
+                        }
+                    }
+                }
+
+                if ($this->timers !== []) {
+                    if ($this->nextTimerDirty || $this->nextTimerAt === null || microtime(true) >= $this->nextTimerAt) {
+                        $this->runTimers();
+                    }
+                }
+                continue;
+            }
+
+            if ($this->isIdle()) {
+                break;
+            }
             $this->tick();
         }
     }
@@ -695,6 +777,7 @@ final class Loop implements Scheduler
     public function watchStalls(?Closure $report, float $threshold = 0.3): void
     {
         $this->onStall = $report;
+        $this->watchingStalls = $report !== null;
         $this->stallThreshold = $threshold;
         $this->lastSuspend = null;
         $this->resumedFrom = null;
