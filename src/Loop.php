@@ -57,6 +57,9 @@ final class Loop implements Scheduler
     /** @var array<int, array<string, string>> stream resource id => reader watcher ids */
     private array $streamReaders = [];
 
+    /** @var array<int, array{0: string, 1: Closure, 2: resource}> O(1) single-reader fast dispatch map */
+    private array $fastReaders = [];
+
     /** @var array<int, array<string, string>> stream resource id => writer watcher ids */
     private array $streamWriters = [];
 
@@ -228,6 +231,11 @@ final class Loop implements Scheduler
         if ($this->pollContext !== null && is_resource($stream)) {
             $streamId = (int) $stream;
             $this->streamReaders[$streamId][$id] = $id;
+            if (count($this->streamReaders[$streamId]) === 1) {
+                $this->fastReaders[$streamId] = [$id, $callback, $stream];
+            } else {
+                unset($this->fastReaders[$streamId]);
+            }
             $this->syncPoll($streamId, $stream);
         }
 
@@ -295,7 +303,19 @@ final class Loop implements Scheduler
             $streamId = (int) $stream;
             unset($this->streamReaders[$streamId][$id], $this->streamWriters[$streamId][$id]);
             if (($this->streamReaders[$streamId] ?? []) === []) {
-                unset($this->streamReaders[$streamId]);
+                unset($this->streamReaders[$streamId], $this->fastReaders[$streamId]);
+            } elseif ($reader !== null) {
+                if (count($this->streamReaders[$streamId]) === 1) {
+                    $onlyId = array_key_first($this->streamReaders[$streamId]);
+                    $onlyReader = $this->readers[$onlyId] ?? null;
+                    if ($onlyReader !== null) {
+                        $this->fastReaders[$streamId] = [$onlyId, $onlyReader['callback'], $onlyReader['stream']];
+                    } else {
+                        unset($this->fastReaders[$streamId]);
+                    }
+                } else {
+                    unset($this->fastReaders[$streamId]);
+                }
             }
             if (($this->streamWriters[$streamId] ?? []) === []) {
                 unset($this->streamWriters[$streamId]);
@@ -1214,6 +1234,11 @@ final class Loop implements Scheduler
         foreach ($watchers as $watcher) {
             /** @var int $streamId */
             $streamId = $watcher->getData();
+            $fast = $this->fastReaders[$streamId] ?? null;
+            if ($fast !== null) {
+                ($fast[1])($fast[2]);
+                continue;
+            }
             $ids = $this->streamReaders[$streamId] ?? null;
             if ($ids === null) {
                 continue;
